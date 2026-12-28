@@ -1,0 +1,76 @@
+name: OTLP reader verification
+on:
+  push:
+    branches: [ci/otlp-reader-d3bda3d]
+permissions:
+  contents: read
+jobs:
+  telemetry:
+    if: github.repository == 'alebgl77/mcp-toolbox'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d3bda3dbb2c010cc433e6fefd1a5854229f79f67
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check parent, diff and formatting
+        run: |
+          set -euo pipefail
+          go version
+          test "$(git rev-parse HEAD^)" = "1b2c065182557e97fa7be749c9404bcd858f480e"
+          test "$(git diff --name-only HEAD^ HEAD)" = "internal/telemetry/gcp_otlp_batch_test.go"
+          git diff --check HEAD^ HEAD
+          test -z "$(gofmt -l internal/telemetry/gcp_otlp_batch_test.go)"
+      - name: Run all four cases ten times under the race detector
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -race -count=10 -v -run '^TestGCPOTLPMetricBatching$' ./internal/telemetry | tee "$RUNNER_TEMP/reader.log"
+          test "$(grep -c -F -- '--- PASS: TestGCPOTLPMetricBatching/' "$RUNNER_TEMP/reader.log")" -eq 40
+      - name: Run telemetry package and vet
+        run: |
+          go test -mod=readonly -race -count=1 -v ./internal/telemetry
+          go vet -mod=readonly ./internal/telemetry
+      - name: Prove missing and undersized limits are detected
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=internal/telemetry/gcp_otlp.go
+          cp "$file" "$RUNNER_TEMP/original.go"
+          trap 'cp "$RUNNER_TEMP/original.go" "$file"' EXIT
+          run_negative() {
+            log="$RUNNER_TEMP/$1.log"
+            if go test -mod=readonly -race -count=1 -v -run '^TestGCPOTLPMetricBatching$' ./internal/telemetry > "$log" 2>&1; then
+              cat "$log"
+              exit 1
+            fi
+            cat "$log"
+            ! grep -q 'WARNING: DATA RACE' "$log" || exit 1
+          }
+          sed -i '/opts = append.*metric.WithMaxExportBatchSize(gcpOTLPMaxPointsPerRequest)/d' "$file"
+          run_negative uncapped
+          grep -F -- '--- PASS: TestGCPOTLPMetricBatching/at_limit' "$log"
+          for name in across_scopes single_histogram multiple_splits; do
+            grep -F -- "--- FAIL: TestGCPOTLPMetricBatching/$name" "$log"
+          done
+          test "$(grep -cF 'got 201 points, want 1..200' "$log")" -eq 2
+          grep -F 'got 401 points, want 1..200' "$log"
+          sed 's/metric.WithMaxExportBatchSize(gcpOTLPMaxPointsPerRequest)/metric.WithMaxExportBatchSize(199)/' "$RUNNER_TEMP/original.go" > "$file"
+          run_negative undersized
+          grep -F -- '--- FAIL: TestGCPOTLPMetricBatching/at_limit' "$log"
+          grep -F '200 points: got 2 requests, want 1' "$log"
+          test "$(grep -cF -- '--- PASS: TestGCPOTLPMetricBatching/' "$log")" -eq 3
+          cp "$RUNNER_TEMP/original.go" "$file"
+          git diff --exit-code
+          go test -mod=readonly -race -count=1 -run '^TestGCPOTLPMetricBatching$' ./internal/telemetry
+      - name: Lint telemetry
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: latest
+          skip-cache: true
+          args: --timeout 6m ./internal/telemetry
